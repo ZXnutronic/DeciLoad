@@ -1,4 +1,4 @@
-; DeciLoad 12.8kbaud Loader v1.1
+; DeciLoad 12.8kbaud Loader v1.2
 ; (c) 2026 Jonah Nuttgens
 ; Unit Interval = 272 T-states
 ; Baud rate = 12868baud at 3.5MHz
@@ -18,8 +18,6 @@ decld12	ld iy,lutbase	;Base address of the 3b/4b decode LUT. 5b/6b LUT is offset
 	ld bc,$FFFE	;IN port address = $FFFE
 	ld hl,retpepo	;Address of self-modifying opcode
 	exx
-	ld a,$1D
-	ld (eborder),a	;Initialise "eborder" opcode to "dec e"
 	ld a,process-jrfrom
 	ld (jrfrom-1),a	;Initialise jump address to "process" routine. This will be modified to point to "decode" when sync byte is found
 	inc bc
@@ -84,7 +82,7 @@ detedge	in (c)		;Loop entry point.
 process	inc bc		;Compensate for dec bc in "bit1" routine if we have not yet started decoding data.
 	ld a,e
 	xor ixh		;Apply polarity inversion to received byte
-	ret c		;5T padding (condition is always false)
+	nop		;4T padding
 	dec ixl		;Test for IXL=1, indicating waiting for sync byte
 	jr nz, pilot
 sync	cp $35		;Test for sync byte
@@ -93,7 +91,9 @@ sync	cp $35		;Test for sync byte
 testpil	cp $CA		;Test for pilot byte
 	jr nz,nopilot	;Neither sync nor pilot byte received. Reset pilot counter.
 nextpil	ld d,2		;Pilot byte matches - capture next 8 bits
-	ld a,7
+	xor a
+	ld (eborder),a	;Change "eborder" instruction to "nop", to start showing border colours
+	ld a,6
 	jr procpad
 pilot	ret z		;5T padding (condition is always false)
 	jr testpil
@@ -101,27 +101,27 @@ nopilot	ld a,$FF
 	ld ixl,a	;Reset pilot counter
 	xor ixh		;Invert polarity for next pilot byte search
 	ld ixh,a
-	add a,2
+	inc a
+	inc a
 	ld d,a		;Next word captured is either 8 bits or 9 bits long, depending on polarity setting
-	ld a,5
-	nop
+	ld a,$1D
+	ld (eborder),a	;Reset "eborder" opcode to "dec e"
+	ld a,4
 procpad	dec a
 	jr nz,procpad	;16T delay loop. Delay = (16a-5)T
 	jr bit1
-datago	xor a
-	ld (eborder),a	;Change "eborder" instruction to "nop", to start showing border colours
-	ld a,decode-jrfrom
+datago	ld a,decode-jrfrom
 	ld (jrfrom-1),a	;Change displacement in jump instruction to point to "decode" routine
-	ld a,6
+	ld a,7
 gopad	dec a
 	jr nz,gopad	;16T delay loop. Delay = (16a-5)T
-	ret nz		;5T padding (condition is always false)
+	or 0		;7T padding
 	jr datago2
 
 ;Time from "process" to "sample1":
-; Via "nextpil" = 100+16a-5+16 = 223T (a=7)
-; Via "nopilot" = 132+16a-5+16 = 223T (a=5)
-; Via "datago": 101+16a-5+31 = 223T (a=6)
+; Via "nextpil" = 116+16a-5+16 = 223T (a=6)
+; Via "nopilot" = 148+16a-5+16 = 223T (a=4)
+; Via "datago": 83+16a-5+33 = 223T (a=7)
 
 
 ;Time from "endui" to "decode" = 39T
@@ -142,7 +142,7 @@ decode	ld a,e		;Invert contents of E first. D will be dealt with later
 	add a,d		;Adding $E0 is equivalent to subtracting 32, to offset the base address for the 5b/6b LUT
 	ld (fetch5b+2),a	;Set the LUT address for the 5b decode
 fetch3b	ld a,(iy+0)	;Fetch 3b/4b LUT decode result
-	cp $E0		;Test for error, indicated by LUT byte value = $E0. Note use of literal $E0 rather than register D, to add 3T.
+	cp d		;Test for error, indicated by LUT byte value = $E0
 	jr z,error
 	and d		;D=$E0. Set the lower 5 bits to zero, keeping only the 3b decode result in the 3 top bits
 	ld e,a		;Store intermediate result
@@ -156,7 +156,7 @@ fetch5b	ld a,(iy+0)	;Fetch 5b/6b LUT decode result
 	ex af,af'
 	ld a,c
 	or b		;Test whether BC=0, and if so, then this was the final checksum byte
-	jr z,exit	;dec bc instruction relocated into "bit1" routine
+	jp z,exit	;dec bc instruction relocated into "bit1" routine
 	ld (hl),d	;Finally, write the decoded byte to memory
 	inc hl		;and increment write address ready for next byte.
 datago2	ld de,$0060	;Prepare to capture 10 bits

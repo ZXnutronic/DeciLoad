@@ -3,12 +3,12 @@
 ; Unit Interval = 208 T-states
 ; Baud rate = 16827baud at 3.5MHz
 
-; Assembled length = 255 bytes
+; Assembled length = 262 bytes
 
 ; Note use of undocumented Z80 opcode ED 70 at "detedge".
 ; This is coded as either "in (c)" or "in f,(c)" depending on the assembler.
 
-	org 65280
+	org 65272
 ; Enter with HL = load start address, IX = byte count (excluding checksum), interrupts disabled.
 decld16	ld iy,lutbase	;Base address of the 3b/4b decode LUT. 5b/6b LUT is offset by -32 bytes, with the first and last 5 entries unused.
 	xor a		;Initialise checksum to zero
@@ -27,7 +27,7 @@ edgedet	dec sp		;Edge detected
 	dec sp		;Decrement Stack Pointer so the return address can be reused next time
 	xor e		;Flip A between $E0 and $E8, opcodes for ret po and ret pe respectively
 	ld (hl),a	;Update opcode at address HL
-	set 2,e		;Border green
+eborder	set 2,e		;This gets modified at runtime to enable / disable display colours
 runout	dec d
 	jr nz,runout	;16T loop to count down the remaining value of D
 
@@ -73,10 +73,10 @@ sync	cp $35		;Test for sync byte
 	inc b		;Otherwise set B back to 1	
 	cp $CA		;Test for pilot byte
 	jr nz,nopilot	;Neither sync nor pilot byte received. Reset pilot counter.
-nextpil	ld d,2		;Pilot byte matches - capture next 8 bits
-	ret nz
-	ret nz		;10T padding
-	jr delset
+nextpil	inc de		;6T padding. Safe to corrupt DE at this point.
+	ld d,2		;Pilot byte matches - capture next 8 bits
+	ld a,$D3	;Second byte of opcode "set 2,e", to enable border colour
+	jr sborder
 pilot	cp $CA		;Test received byte against pilot pattern $CA
 	nop
 	nop
@@ -87,21 +87,23 @@ nopilot	ld b,$FF	;Reset pilot counter
 	ld c,a
 	add a,2
 	ld d,a		;Next word captured is either 8 bits or 9 bits long, depending on polarity setting
-	nop
-delset	ld a,4
+	ld a,$DB	;Second byte of opcode "set 3,e", to disable border colour
+sborder	ld (eborder+1),a	;Enable or disable border colour
+delset	ld a,3
 procpad	dec a
 	jr nz,procpad	;16T delay loop. Delay = (16a-5)T
 	jr bit1
 datago	ld a,decode-jrfrom
 	ld (jrfrom-1),a	;Change displacement in jump instruction to point to "decode" routine
 	ld de,$0060	;Prepare to capture 10 bits
-	jr delset
+	ld a,4
+	jr procpad
 
 ;Time from "process" to "sample1":
-; Via "sync" and "nextpil" = 84+16a-5+16 = 159T (a=4)
-; Via "pilot" and "nextpil" = 84+16a-5+16 = 159T (a=4)
-; Via "sync" and "nopilot" = 94+16a-5+16 = 169T (a=4) *slight timing offset here, but this is a rare (error) condition anyway!
-; Via "pilot" and "nopilot" = 84+16a-5+16 = 159T (a=4)
+; Via "sync" and "nextpil" = 100+16a-5+16 = 159T (a=3)
+; Via "pilot" and "nextpil" = 100+16a-5+16 = 159T (a=3)
+; Via "sync" and "nopilot" = 110+16a-5+16 = 169T (a=3) *slight timing offset here, but this is a rare (error) condition anyway!
+; Via "pilot" and "nopilot" = 100+16a-5+16 = 159T (a=3)
 ; Via "datago": 84+16a-5+16 = 159 (a=4)
 
 
@@ -115,7 +117,7 @@ detedge	in (c)		;Loop entry point.
 
 ;Time from "endui" to "decode" = 39T
 
-;Now the 8b/10b decoding routine. Will need to reset B to FF at end.
+;Now the 8b/10b decoding routine. B is no longer needed as the pilot counter, so can be reused here.
 decode	bit 6,d		;Determine which decode phase we are in
 	jp nz,fetch3b	;Skip to second stage of decode
 
@@ -146,7 +148,6 @@ fetch3b	ld a,(iy+0)	;Fetch 3b/4b LUT decode result
 	and d		;D=$E0. Set the lower 5 bits to zero, keeping only the 3b decode result in the 3 top bits
 	ld b,a		;Store intermediate result
 fetch5b	ld a,(iy+0)	;Fetch 5b/6b LUT decode result
-	;Possible future upgrade here by adding cp $3C / jr z,nn to test for K28 control codes.
 	or d		;D=$E0. Set the upper 3 bits to one, keeping only the 5b decode result in the lower 5 bits
 	xor b		;Combine 3b and 5b results. The 3b value will end up inverted from the LUT contents.
 	ld b,a		;Final decode result
