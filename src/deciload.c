@@ -1,6 +1,6 @@
 /*
 
-DeciLoad Encoder v1.1.1 (c) 2026 Jonah Nuttgens
+DeciLoad Encoder v1.5 (c) 2026 Jonah Nuttgens
 =============================================
 
 Fast tape-loading system for the ZX Spectrum, using the 8b/10b encoding scheme.
@@ -14,7 +14,7 @@ The encoding tables and use of Running Disparity are as published on Wikipedia:
 
 https://en.wikipedia.org/wiki/8b/10b_encoding
 
-Only the Data symbols (including the "Primary" and "Alternate" D.x.7 codes) are used. Control symbols (K.xx.x) are not used at present.
+The encoding is slightly modified from the "standard" 8b/10b scheme, by default. The D.x.A7 codes are excluded, and replaced with K.28.x sequences. This modification limits the maximum number of consecutive zeroes or ones in the encoded bit-stream to four (rather than five for the "standard" encoding). The modification is disabled if the baud rate setting is >16kbaud, since the 16.8kbaud loader routine does not support the modified encoding.
 
 The audio WAV file is constructed from the encoded bit sequence by shaping each bit with a predefined impulse response, multiplied by -1 for a logic "0" or +1 for a logic "1", and then overlaying these impulse responses at fixed intervals. The impulse response shape is pre-computed in the "wsinc" array, oversampled at (typically) 32x the baud-rate. Linear interpolation is used between the points in this array to allow the impulse function to be shifted with floating-point precision relative to the WAV sample-rate. Successive impulse response functions are summed into the WAV output buffer, at fixed intervals defined by the baud-rate.
 
@@ -36,14 +36,23 @@ deciload <options> <input filename> <output filename>
 
 Options (note no space between the specifier letter and the value):
 	-r<sample rate> : Sample rate for output WAV file (default 44100)
-	-b<baud rate> : Baud rate for encoded data (default 10417)
+	-b<baud rate> : Baud rate for encoded data (default 12868)
 	-s<sync byte> : Sync byte value, in hexadecimal (default 0x35)
-	-l<frequency> : Corner frequency for first low-frequency correction filter, in Hz (default 1200)
+	-l<frequency> : Corner frequency for first low-frequency correction filter, in Hz (default 1250)
 	-L<frequency> : Corner frequency for second low-frequency correction filter, in Hz (default 0)
-	-a<amplitude> : Amplitude of impulse response, in decimal (default 43)
-	-e<emphasis %> : Percentage pre-emphasis, from 0 to 100 (default 50)
-	-o<offset> : Offset pre-emphasis waveform, to correct tape phase distortion. Valid range -1 to +1 (default -0.5)
+	-a<amplitude> : Amplitude of impulse response, in decimal (default 24)
+	-e<emphasis %> : Percentage pre-emphasis, from 0 to 100 (default 66)
+	-w<emphasis width> : Width of pre-emphasis pulse, in UI (default 2.8)
+	-o<offset> : Offset pre-emphasis waveform, to correct tape phase distortion, in seconds (default -4.4e-5)
 	-p<time> : Time-constant for phase-correction filter (default 0)
+	-d<debug mode> : 1 generates alternating impulses, 2 generates square wave
+	-x<exclude> : Set to 1 exclude D.x.A7 symbols (default 1 unless baud_rate > 16k)
+
+Version History:
+================
+v1.0: First release
+v1.1: Changed WAV output to 8-bit format; appended a lead-out byte to avoid truncation of final bit
+v1.5: Modified encoding to avoid runs of 5 consecutive 1's / 0's, by substituting K.28 control codes for output words that would otherwise generate D.x.A7 symbols. Changed waveform construction method using positive / negative impulse responses to demark rising / falling data transitions, applying an integrator function to convert to the desired "square wave" format. Re-optimised default equalisation settings.
 
  */
 
@@ -65,17 +74,17 @@ typedef struct {
 
 FILE* write_wav_head(char *filename, FormatChunk *fmt_chunk, unsigned long data_size);
 float bessel(float x);
-short int enc8b10b(char input_byte, char rdp);
+short int enc8b10b(char input_byte, char rdp, int subs_mode);
 
 
 int main(int argc, char *argv[]){
 
 /* Variables */
 float		*wsinc;			/* Pointer to windowed-sinc array */
-int		wsinc_res=32;		/* resolution (oversampling ratio) of windowed sinc function */
-int		wsinc_len=4;		/* Length of impulse response. Set to 4 for dual raised-cosine */
-char		input_fname[64];
-char		output_fname[64];
+int		wsinc_res=64;		/* resolution (oversampling ratio) of windowed sinc function */
+int		wsinc_len=4;		/* Length of impulse response, in units of 1UI */
+char		input_fname[256];
+char		output_fname[256];
 float		kbw_b=12;		/* B parameter of Kaiser-Bessel window function */
 int		i;			/* Index used in various FOR loops */
 float		temp, temp1;
@@ -83,6 +92,7 @@ FILE		*input_ptr;
 FormatChunk	wave_fmt_chunk;
 unsigned long	input_data_size;
 char		input_data[256];	/* Process 256 bytes of input file at a time */
+float		*impulse;		/* Storage for impulse data before applying to process buffer */
 float		*wav_process;		/* Storage for intermediate processing of WAV data */
 char		*wav_data_out;		/* Storage space for WAV data */
 FILE		*output_ptr;
@@ -90,9 +100,8 @@ int		wsinc_size;
 float		kbw;
 unsigned long	output_data_size;
 unsigned long	wav_sample_rate = 44100;
-float		baud_rate = 10417;	/* Baud rate for 1UI = 336T at 3.5MHz */
+float		baud_rate = 12868;	/* Baud rate for 1UI = 272T at 3.5MHz */
 int		wav_buffer_size;
-int		input_file_pos;		/* Position of input file at beginning of input data buffer */
 int		output_file_pos;	/* Sample number of output file being worked on */
 int		block_size;		/* Size of data block being processed in current iteration of main loop */
 unsigned long	bit_number;		/* Number of current bit being processed in output stream */
@@ -104,22 +113,32 @@ short int	bit_mask;
 short int	data_enc;		/* 10-bit encoded data byte */
 char		rdp;			/* Running disparity: 0 means -1, 1 means +1 */
 float		bit_value;
+float		data_state;
+float		impulse_energy;
+float		wav_value;		/* This is the integral of the "wav_process" data, converting the impulse response to a step response */
 float		wsinc_pos;		/* Exact position into windowed-sinc array to be interpolated */
 int		wsinc_pos_int;
 float		wsinc_pos_frac;
 int		rdp_debug = -1;
-float		emphasis = 50;		/* Percentage pre-emphasis */
-float		emph_offset = -0.5;	/* Offset of de-emphasis pulse, range -1 to +1 */
-float		f_lf = 1200;		/* Corner frequency for first LF compensation stage */
+int		cid0 = 0;
+int		cid1 = 0;
+int		cid5count = 0;
+float		emphasis = 66;		/* Percentage pre-emphasis */
+float		emph_offset = -4.4e-5;	/* Offset of de-emphasis pulse in seconds */
+float		emph_len = 2.8;		/* Length of emphasis impulse in units of 1UI */
+float		impulse_len = 1.4;	/* Length of impulse in units of 1UI */
+float		f_lf = 1250;		/* Corner frequency for first LF compensation stage */
 float		f_lf2 = 0;		/* Corner frequency for second LF compensation stage */
 float		t_apf = 0;		/* Time-constant for all-pass filter */
+int		debug_mode = 0;		/* Mode 1 generates alternating impulses; Mode 2 generates square-wave */
+int		subs_mode = 1;		/* Set to 1 to enable code substitutions to avoid D.x.A.7 symbols */
 float		int_coef;
 float		int_coef2;
 float		apf_coef;
 float		integrator = 0;
 float		integrator2 = 0;
 float		c_apf = 0;		/* Low-pass filter forming part of the all-pass filter */
-float		wav_amp = 43;
+float		wav_amp = 24;
 int		leadin_bytes = 500;	/* Number of lead-in bytes, including sync byte */
 char		pilot_byte = 0xCA;
 char		sync_byte = 0x35;
@@ -140,8 +159,11 @@ for(i=1; i<argc; i++)
 			case 'L': sscanf(argv[i]+2, "%f", &f_lf2); break;
 			case 'a': sscanf(argv[i]+2, "%f", &wav_amp); break;
 			case 'e': sscanf(argv[i]+2, "%f", &emphasis); break;
+			case 'w': sscanf(argv[i]+2, "%f", &emph_len); break;
 			case 'o': sscanf(argv[i]+2, "%f", &emph_offset); break;
 			case 'p': sscanf(argv[i]+2, "%f", &t_apf); break;
+			case 'd': sscanf(argv[i]+2, "%d", &debug_mode); break;
+			case 'x': sscanf(argv[i]+2, "%d", &subs_mode); break;
 		}
 	else{
 		strcpy(input_fname, output_fname);
@@ -199,6 +221,7 @@ if((output_ptr=write_wav_head(output_fname, &wave_fmt_chunk, output_data_size+25
 
 /* Allocate memory for data arrays */
 wsinc = (float*)malloc(wsinc_size*sizeof(float)); /* Space for half of Windowed-Sinc function (symmetrical) */
+impulse = (float*)malloc(impulse_duration*sizeof(float));
 wav_process = (float*)malloc(wav_buffer_size*sizeof(float));
 wav_data_out = (char*)malloc(wav_buffer_size); /* Allocate enough space for (wav_buffer_size) output samples */
 
@@ -212,7 +235,9 @@ if((wav_data_out == NULL) || (wav_process == NULL) \
 /* Generate windowed-sinc function */
 /* Replaced for this version with a raised-cosine pulse */
 
-emphasis = 0.005 * emphasis; /* Convert emphasis from percentage to mult factor */
+emph_offset = emph_offset * baud_rate;	/* Convert emph_offset from time to number of UI */
+emphasis = 0.005 * emphasis * impulse_len / emph_len; /* Convert emphasis from percentage to mult factor */
+
 
 /* temp1 = bessel(kbw_b); */
 
@@ -226,11 +251,16 @@ for (i=0; i<wsinc_size; i++){
 	*(wsinc+i) = kbw * sin(temp) / temp; */
 
 	/* Calculate raised cosine function (Bessel window is unused) */
-	temp = (float)i / wsinc_res - wsinc_len/2;
-	*(wsinc+i) = -emphasis - (emphasis * cos(M_PI * 0.5 * temp));
+	temp = (float)i / wsinc_res - wsinc_len/2;	/* "temp" is the sample index, in units of 1UI, centred on 0. */
+
+	if (((temp/emph_len) > -0.5) && ((temp/emph_len) < 0.5))
+		*(wsinc+i) = -emphasis - (emphasis * cos(2 * M_PI * temp / emph_len));
+	else
+		*(wsinc+i) = 0;
+
 	temp += emph_offset;
-	if ((temp > -1) && (temp < 1))
-		*(wsinc+i) += 0.5 + emphasis + ((0.5 + emphasis) * cos(M_PI * temp));
+	if (((temp/impulse_len) > -0.5) && ((temp/impulse_len) < 0.5))
+		*(wsinc+i) += 0.5 + (0.5 * cos(2 * M_PI * temp / impulse_len));
 }
 
 
@@ -241,12 +271,17 @@ if (t_apf == 0)
 else
 	apf_coef = exp(-0.5/(wav_sample_rate*t_apf));
 
+if (baud_rate > 15999) subs_mode = 0;
+
+
 /* Start of main processing block */
 
 bit_number = 0;
 output_pos = 0;
 output_file_pos = 0;
 rdp = 0;
+data_state = 0;
+wav_value = 0;
 
 /* Clear output buffer */
 for (i=0; i<wav_buffer_size; i++)
@@ -283,7 +318,7 @@ while(input_data_size){
 
 		if(!leadin_bytes){
 			/* Encode data byte */
-			data_enc = enc8b10b(input_data[i], rdp);
+			data_enc = enc8b10b(input_data[i], rdp, subs_mode);
 			checksum += input_data[i];
 			if(data_enc&0x0400)
 				rdp = 1;
@@ -300,19 +335,46 @@ while(input_data_size){
 			bit_mask = 128;
 			}
 
-		for(; bit_mask!=0; bit_mask>>=1){
-			if(bit_mask & data_enc)
-				bit_value = 1;
+		if(debug_mode){			/* Overwrite encoded data with all 1's or all 0's, depending on whether iteration counter is odd or even */
+			if(i & 1)
+				data_enc = 0x03FF;
 			else
+				data_enc = 0;
+		}
+	
+		for(; bit_mask!=0; bit_mask>>=1){
+			if(bit_mask & data_enc){
+				bit_value = 1;
+				cid1++;
+				cid0 = 0;
+			}
+			else{
 				bit_value = -1;
+				cid0++;
+				cid1 = 0;
+			}
 
-			rdp_debug += bit_value;
+			if(debug_mode == 1)	/* In debug mode 1 (impulse), only allow one non-zero bit value in each run */
+				if((cid1 > 1) || (cid0 > 1))
+					bit_value = 0;
+
+			if ((cid0 == 5) || (cid1 == 5))
+				cid5count++;
+
+			if(!debug_mode)
+				rdp_debug += bit_value;
 			if ((rdp_debug == 4) || (rdp_debug == -4)){
 				printf("RDP out of range; input byte = %d\nRDP = %d; encoded value = %d\n", input_data[i], rdp_debug, data_enc);
 				return(1);
 			}
 
 			/* Core function... */
+
+			/* The impulse function is resampled at the WAV rate using linear interpolation between entries in the "wsinc" array. */
+			/* The resampled impulse is initially stored in the "impulse" array. The resampling can result in some amplitude variation due to rounding errors, */
+			/* So the total energy of the impulse is accumulated, and the waveform is then scaled as required to normalise the total impulse energy. */
+
+			impulse_energy = 0;
 
 			for (subsample_num=0; subsample_num<impulse_duration; subsample_num++){
 
@@ -327,12 +389,26 @@ while(input_data_size){
 				wsinc_pos_int = wsinc_pos;
 				wsinc_pos_frac = wsinc_pos - wsinc_pos_int;
 
-				if((wsinc_pos_int+1)<wsinc_size)
-					wav_process[sample_index] += bit_value*(wsinc[wsinc_pos_int]*(1-wsinc_pos_frac)+wsinc[wsinc_pos_int+1]*wsinc_pos_frac);
+				if((wsinc_pos_int+1)<wsinc_size){
+					temp = wsinc[wsinc_pos_int]*(1-wsinc_pos_frac)+wsinc[wsinc_pos_int+1]*wsinc_pos_frac;
+					impulse[subsample_num] = temp;
+					impulse_energy += temp;
+				}
+				else
+					impulse[subsample_num] = 0;
+
+			}
+
+			for (subsample_num=0; subsample_num<impulse_duration; subsample_num++){
+
+				sample_index = output_pos+subsample_num+1; /* Plus 1 to round up */
+
+				wav_process[sample_index] += (bit_value-data_state)*impulse[subsample_num]/impulse_energy;
 
 			}
 
 			bit_number++;
+			data_state = bit_value;		/* Data state is set to current bit value. An impulse (positive or negative) is generated in the wav_process buffer only when bit_value changes. */
 			output_pos = (bit_number * (wav_sample_rate / baud_rate))-output_file_pos; /* This is the exact (fractional) position in the output wave array where the current impulse response begins */
 		}
 
@@ -341,13 +417,14 @@ while(input_data_size){
 /*	printf("%d bytes left; output_pos = %f\n", input_data_size, output_pos); */
 
 	/* Now calculate how many samples to write to the WAV file, and shunt the buffer contents along */
-	/* Note that block_size changes meaning here, from number of input data bytes processed to number of WAV samples */
+	/* Note that "block_size" changes meaning here, from number of input data bytes processed to number of WAV samples */
 
 	block_size = output_pos;
 	
 	for(i=0; i<block_size; i++){
-		temp = integrator + wav_process[i]; 	/* Output of first LF correction stage */
-		integrator = 0.98 * integrator + int_coef * wav_process[i];
+		wav_value = 0.995*wav_value + wav_process[i];	/* Convert impulse stream into NRZ data stream */
+		temp = integrator + wav_value; 	/* Output of first LF correction stage */
+		integrator = 0.98 * integrator + int_coef * wav_value;
 		temp1 = integrator2 + temp;
 		integrator2 = 0.98 * integrator2 + int_coef2 * temp;
 		c_apf = c_apf * apf_coef + temp1 * (1.0 - apf_coef);
@@ -381,8 +458,9 @@ block_size = (int)(output_data_size)-output_file_pos;
 
 
 for(i=0; i<block_size; i++){
-	temp = integrator + wav_process[i]; 	/* Output of first LF correction stage */
-	integrator = 0.98 * integrator + int_coef * wav_process[i];
+	wav_value = 0.995*wav_value + wav_process[i];	/* Convert impulse stream into NRZ data stream */
+	temp = integrator + wav_value; 	/* Output of first LF correction stage */
+	integrator = 0.98 * integrator + int_coef * wav_value;
 	temp1 = integrator2 + temp;
 	integrator2 = 0.98 * integrator2 + int_coef2 * temp;
 	c_apf = c_apf * apf_coef + temp1 * (1.0 - apf_coef);
@@ -410,7 +488,8 @@ fwrite(wav_data_out, 1, 256, output_ptr);
 output_file_pos += block_size+256;
 printf("%d samples written\n", output_file_pos);
 printf("RDP at end = %d\n", rdp_debug);
-
+if(subs_mode == 0)
+	printf("5 CIDs occurred %d times\n", cid5count);
 
 
 /* Free memory allocations */
@@ -483,10 +562,23 @@ float bessel(float x){
 /* Encoding table implemented as per Wikipedia 8b/10b page. Output placed in bits 9:0 of output word, to be transmitted MSB first. */
 /* Running Disparity bit is placed in bit 10 of output word. This needs to be passed to the rdp input for the subsequent call of the function. */
 
-short int enc8b10b(char input_byte, char rdp){
+short int enc8b10b(char input_byte, char rdp, int subs_mode){
 	unsigned char sub_word;
 	short int output_word;
 	char da7; /* Flag to indicate potential use of D.x.A.7 in 3b4b code */
+
+	/* Test for exceptions */
+	if ((subs_mode)&&(rdp)){
+		if (input_byte == (char)0xEB) return(0x30C);		// D.11.7 (RD+) -> K.28.3
+		else if (input_byte == (char)0xED) return(0x30A);	// D.13.7 (RD+) -> K.28.2
+		else if (input_byte ==(char) 0xEE) return(0x309);	// D.14.7 (RD+) -> K.28.6
+	}
+	else if (subs_mode){
+		if (input_byte == (char)0xF1) return(0x4F6);		// D.17.7 (RD-) -> K.28.6
+		else if (input_byte == (char)0xF2) return(0x4F5);	// D.18.7 (RD-) -> K.28.2
+		else if (input_byte == (char)0xF4) return(0x4F3);	// D.20.7 (RD-) -> K.28.3
+	}
+
 	
 	da7 = 0;
 	sub_word = input_byte&31;
